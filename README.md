@@ -7,16 +7,16 @@
 [![License](https://img.shields.io/packagist/l/k2gl/token-status-list)](https://packagist.org/packages/k2gl/token-status-list)
 
 Token Status List
-([draft-ietf-oauth-status-list](https://datatracker.ietf.org/doc/draft-ietf-oauth-status-list/))
+([draft-ietf-oauth-status-list-22](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-status-list-22))
 in pure PHP: the revocation mechanism behind SD-JWT VC and the EU Digital Identity Wallet.
 An issuer publishes one signed, compressed bit array for many tokens; each token carries a
 `status` claim pointing at that list and an index into it. A relying party fetches the list
 once, verifies it, and reads a couple of bits.
 
 Both sides are covered: build and sign a Status List Token, and resolve and check the status
-of a Referenced Token. Tracks **draft -21**. SD-JWT VC (draft -19) requires the Status List
-Token of a credential's `status` claim to be in JWT format — exactly what this package
-implements; [k2gl/sd-jwt-vc](https://github.com/k2gl/sd-jwt-vc) hands you the claim,
+of a Referenced Token. Implements the **JWT format from draft -22**. For the `status_list`
+mechanism in SD-JWT VC, the referenced Status List Token is a JWT.
+[k2gl/sd-jwt-vc](https://github.com/k2gl/sd-jwt-vc) exposes the credential's `status` claim;
 `StatusReference::fromClaim()` takes it from there. The test suite reproduces the draft's Appendix C
 test vectors byte for byte — the 1-, 2-, 4- and 8-bit lists both decode to the listed
 statuses and re-encode to the exact `lst` values.
