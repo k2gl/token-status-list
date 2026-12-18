@@ -157,6 +157,10 @@ complete ZLIB stream, and a list that inflates beyond a size limit (16 MiB by de
   dependency; the JOSE side is what SD-JWT VC deployments use.
 - MAC-protected tokens (Section 11.6) are not supported; asymmetric signatures only.
 
+## Further reading
+
+- [Applying token status in a relying party](docs/status-policy.md)
+
 ## License
 
 MIT © [Nick Harin](https://github.com/k2gl)
