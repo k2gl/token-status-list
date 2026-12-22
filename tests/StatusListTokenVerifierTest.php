@@ -305,6 +305,7 @@ final class StatusListTokenVerifierTest extends TokenStatusListTestCase
 
     public function testDoesNotResolveKeysForAnUnexpectedSubject(): void
     {
+        // arrange
         $resolver = new class () implements KeyResolver {
             public function resolve(stdClass $header, stdClass $payload): Verifier
             {
@@ -312,6 +313,7 @@ final class StatusListTokenVerifierTest extends TokenStatusListTestCase
             }
         };
 
+        // act + assert
         fact(fn () => self::verifier()->verify(self::issueToken(), $resolver, expectedUri: 'https://example.com/other'))
             ->throws(InvalidStatusListTokenException::class, 'does not match the referenced URI');
     }
@@ -319,8 +321,10 @@ final class StatusListTokenVerifierTest extends TokenStatusListTestCase
     public function testRejectsNullCriticalExtensionsAndUnencodedPayloads(): void
     {
         foreach ([['crit' => null], ['b64' => false], ['b64' => null]] as $additional) {
+            // arrange
             $compact = self::craft($additional + ['alg' => 'ES256', 'typ' => 'statuslist+jwt'], self::validPayload());
 
+            // act + assert
             fact(fn () => self::verifier()->verify($compact, self::localVerifier()))
                 ->throws(InvalidStatusListTokenException::class, 'critical header extension');
         }
@@ -328,8 +332,10 @@ final class StatusListTokenVerifierTest extends TokenStatusListTestCase
 
     public function testRejectsAReplayOlderThanTheConfiguredMaximumAge(): void
     {
+        // arrange
         $verifier = new StatusListTokenVerifier(clock: self::CLOCK, maxAgeSeconds: 60);
 
+        // act + assert
         fact(fn () => $verifier->verify(self::issueToken(), self::localVerifier()))
             ->throws(InvalidStatusListTokenException::class, 'configured maximum age');
         fact($verifier->verify(self::issueToken(issuedAt: self::CLOCK - 59), self::localVerifier())->issuedAt())
@@ -338,8 +344,10 @@ final class StatusListTokenVerifierTest extends TokenStatusListTestCase
 
     public function testFreshnessDoesNotOverflow(): void
     {
+        // arrange
         $token = self::verifier()->verify(self::issueToken(expiresAt: null, ttl: PHP_INT_MAX), self::localVerifier());
 
+        // act + assert
         fact($token->freshUntil(self::CLOCK))->is(PHP_INT_MAX);
     }
 

@@ -21,7 +21,9 @@ use Throwable;
  *
  * ```php
  * $resolver = new StatusListResolver(
- *     $psr18Client, $psr17RequestFactory, $issuerKey,
+ *     httpClient: $psr18Client,
+ *     requestFactory: $psr17RequestFactory,
+ *     key: $issuerKey,
  *     allowedUris: ['https://example.com/statuslists/1'],
  *     cache: $psr16Cache,
  * );
@@ -107,7 +109,12 @@ final class StatusListResolver
 
         $historicalUri = $uri . (str_contains($uri, '?') ? '&' : '?') . 'time=' . $at;
 
-        return $this->verifier->verify($this->request($historicalUri), $this->key, expectedUri: $uri, at: $at);
+        return $this->verifier->verify(
+            compact: $this->request($historicalUri),
+            key: $this->key,
+            expectedUri: $uri,
+            at: $at,
+        );
     }
 
     private static function isHttpsUrl(string $uri): bool
