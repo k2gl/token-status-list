@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace K2gl\TokenStatusList;
 
+use InvalidArgumentException;
 use K2gl\Dsse\Verifier;
-use K2gl\TokenStatusList\Exception\InvalidStatusListTokenException;
 use K2gl\TokenStatusList\Exception\StatusListFetchFailed;
 use K2gl\TokenStatusList\Exception\TokenStatusListException;
 use Psr\Http\Client\ClientInterface;
@@ -20,7 +20,11 @@ use Throwable;
  * Referenced Token (Section 8.3)?
  *
  * ```php
- * $resolver = new StatusListResolver($psr18Client, $psr17RequestFactory, $issuerKey, cache: $psr16Cache);
+ * $resolver = new StatusListResolver(
+ *     $psr18Client, $psr17RequestFactory, $issuerKey,
+ *     allowedUris: ['https://example.com/statuslists/1'],
+ *     cache: $psr16Cache,
+ * );
  * $status = $resolver->check(StatusReference::fromClaim($payload->status));
  * ```
  *
@@ -32,14 +36,30 @@ final class StatusListResolver
 {
     public const MEDIA_TYPE = 'application/statuslist+jwt';
 
+    /**
+     * @param list<string> $allowedUris trusted HTTPS list and redirect URLs
+     * @param int $maxResponseBytes maximum JWT response size before decoding
+     */
     public function __construct(
         private readonly ClientInterface $httpClient,
         private readonly RequestFactoryInterface $requestFactory,
         private readonly Verifier|KeyResolver $key,
+        private readonly array $allowedUris,
         private readonly StatusListTokenVerifier $verifier = new StatusListTokenVerifier,
         private readonly ?CacheInterface $cache = null,
         private readonly int $maxRedirects = 3,
-    ) {}
+        private readonly int $maxResponseBytes = 32 * 1024 * 1024,
+    ) {
+        if ($allowedUris === [] || $maxRedirects < 0 || $maxResponseBytes < 1) {
+            throw new InvalidArgumentException('Configure trusted status list URLs and positive response limits.');
+        }
+
+        foreach ($allowedUris as $uri) {
+            if (! self::isHttpsUrl($uri)) {
+                throw new InvalidArgumentException(sprintf('Invalid trusted HTTPS status list URL "%s".', $uri));
+            }
+        }
+    }
 
     /** Section 8.3 steps 2–7: resolve the referenced token and read the status at its index. */
     public function check(StatusReference $reference): Status
@@ -55,6 +75,8 @@ final class StatusListResolver
      */
     public function fetch(string $uri, ?int $at = null): StatusListToken
     {
+        $this->assertAllowed($uri);
+
         if ($at !== null) {
             return $this->fetchAt($uri, $at);
         }
@@ -73,22 +95,39 @@ final class StatusListResolver
 
     private function fetchAt(string $uri, int $at): StatusListToken
     {
-        $query = 'time=' . $at;
-        $historicalUri = $uri . (str_contains($uri, '?') ? '&' : '?') . $query;
-        $token = $this->verifier->verify($this->request($historicalUri), $this->key, expectedUri: $uri);
+        $query = parse_url($uri, PHP_URL_QUERY);
 
-        // A static host ignores the query and serves the current list; the
-        // response only counts if it was actually valid at the requested time.
-        if ($token->issuedAt() > $at || ($token->expiresAt() !== null && $token->expiresAt() <= $at)) {
-            throw new InvalidStatusListTokenException(sprintf(
-                'The Status List Token served for time %d was not valid then (iat %d, exp %s).',
-                $at,
-                $token->issuedAt(),
-                $token->expiresAt() ?? 'none',
-            ));
+        if (is_string($query)) {
+            foreach (explode('&', $query) as $parameter) {
+                if (urldecode(explode('=', $parameter, 2)[0]) === 'time') {
+                    throw new StatusListFetchFailed('The status list URL already contains a time parameter.');
+                }
+            }
         }
 
-        return $token;
+        $historicalUri = $uri . (str_contains($uri, '?') ? '&' : '?') . 'time=' . $at;
+
+        return $this->verifier->verify($this->request($historicalUri), $this->key, expectedUri: $uri, at: $at);
+    }
+
+    private static function isHttpsUrl(string $uri): bool
+    {
+        $parts = parse_url($uri);
+
+        return filter_var($uri, FILTER_VALIDATE_URL) !== false
+            && $parts !== false
+            && strtolower($parts['scheme'] ?? '') === 'https'
+            && isset($parts['host'])
+            && ! array_key_exists('user', $parts)
+            && ! array_key_exists('pass', $parts)
+            && ! array_key_exists('fragment', $parts);
+    }
+
+    private function assertAllowed(string $uri): void
+    {
+        if (! in_array($uri, $this->allowedUris, true)) {
+            throw new StatusListFetchFailed(sprintf('The status list URL "%s" is not trusted.', $uri));
+        }
     }
 
     private function request(string $uri): string
@@ -109,6 +148,7 @@ final class StatusListResolver
                 }
 
                 $location = $response->getHeaderLine('Location');
+                $this->assertAllowed($location);
 
                 continue;
             }
@@ -127,14 +167,51 @@ final class StatusListResolver
             ));
         }
 
-        return trim((string) $response->getBody());
+        $body = $response->getBody();
+        $size = $body->getSize();
+
+        if ($size !== null && $size > $this->maxResponseBytes) {
+            throw new StatusListFetchFailed('The Status List Token response exceeds the configured size limit.');
+        }
+
+        $compact = '';
+
+        try {
+            if ($body->isSeekable()) {
+                $body->rewind();
+            }
+
+            while (true) {
+                $chunk = $body->read(8192);
+
+                $compact .= $chunk;
+
+                if (strlen($compact) > $this->maxResponseBytes) {
+                    throw new StatusListFetchFailed('The Status List Token response exceeds the configured size limit.');
+                }
+
+                if ($body->eof()) {
+                    break;
+                }
+
+                if ($chunk === '') {
+                    throw new StatusListFetchFailed('The Status List Token response stream stopped before EOF.');
+                }
+            }
+        } catch (StatusListFetchFailed $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            throw new StatusListFetchFailed('Reading the Status List Token response failed.', previous: $e);
+        }
+
+        return trim($compact);
     }
 
     private function send(string $uri): ResponseInterface
     {
-        $request = $this->requestFactory->createRequest('GET', $uri)->withHeader('Accept', self::MEDIA_TYPE);
-
         try {
+            $request = $this->requestFactory->createRequest('GET', $uri)->withHeader('Accept', self::MEDIA_TYPE);
+
             return $this->httpClient->sendRequest($request);
         } catch (Throwable $e) {
             throw new StatusListFetchFailed(sprintf('Fetching %s failed: %s', $uri, $e->getMessage()), previous: $e);
@@ -147,16 +224,23 @@ final class StatusListResolver
             return null;
         }
 
-        $compact = $this->cache->get(self::cacheKey($uri));
+        $entry = $this->cache->get(self::cacheKey($uri));
+        $now = $this->verifier->now();
 
-        if (! is_string($compact)) {
+        if (! is_array($entry)
+            || ! is_string($entry['compact'] ?? null)
+            || ! is_int($entry['fetchedAt'] ?? null)
+            || $entry['fetchedAt'] > $now
+            || strlen($entry['compact']) > $this->maxResponseBytes) {
             return null;
         }
 
-        // The cache is storage, not a trust boundary: a stale or tampered copy
-        // simply fails verification and triggers a fresh fetch.
+        // Recheck signature, subject, age and freshness even on cache hits.
         try {
-            return $this->verifier->verify($compact, $this->key, expectedUri: $uri);
+            $token = $this->verifier->verify($entry['compact'], $this->key, expectedUri: $uri);
+            $freshUntil = $token->freshUntil($entry['fetchedAt']);
+
+            return $freshUntil !== null && $freshUntil > $now ? $token : null;
         } catch (TokenStatusListException) {
             return null;
         }
@@ -175,11 +259,15 @@ final class StatusListResolver
             return;
         }
 
-        $this->cache->set(self::cacheKey($uri), $token->toCompact(), $freshUntil - $now);
+        $this->cache->set(
+            self::cacheKey($uri),
+            ['compact' => $token->toCompact(), 'fetchedAt' => $now],
+            (int) min(PHP_INT_MAX, $freshUntil - $now),
+        );
     }
 
     private static function cacheKey(string $uri): string
     {
-        return 'k2gl_tsl_' . hash('sha256', $uri);
+        return hash('sha256', 'k2gl_tsl_' . $uri);
     }
 }

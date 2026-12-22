@@ -83,7 +83,7 @@ final class StatusListToken
     public function freshUntil(int $fetchedAt): ?int
     {
         $candidates = array_filter([
-            $this->ttl === null ? null : $fetchedAt + $this->ttl,
+            $this->ttl === null ? null : ($fetchedAt > PHP_INT_MAX - $this->ttl ? PHP_INT_MAX : $fetchedAt + $this->ttl),
             $this->expiresAt,
         ], static fn (?int $time): bool => $time !== null);
 

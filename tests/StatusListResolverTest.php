@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace K2gl\TokenStatusList\Tests;
 
+use InvalidArgumentException;
 use K2gl\TokenStatusList\Exception\InvalidStatusListException;
 use K2gl\TokenStatusList\Exception\InvalidStatusListTokenException;
 use K2gl\TokenStatusList\Exception\StatusListFetchFailed;
@@ -16,6 +17,8 @@ use K2gl\TokenStatusList\Tests\Support\TokenStatusListTestCase;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Nyholm\Psr7\Response;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Psr\Http\Message\StreamInterface;
 use RuntimeException;
 
 use function K2gl\PHPUnitFluentAssertions\fact;
@@ -66,7 +69,7 @@ final class StatusListResolverTest extends TokenStatusListTestCase
         ]);
 
         // act
-        $token = self::resolver($http)->fetch(self::LIST_URI);
+        $token = self::resolver($http, allowedUris: [self::LIST_URI, 'https://cdn.example.com/statuslists/1'])->fetch(self::LIST_URI);
 
         // assert: the token still names the original URI
         fact($token->subject())->is(self::LIST_URI);
@@ -86,6 +89,7 @@ final class StatusListResolverTest extends TokenStatusListTestCase
             requestFactory: new Psr17Factory,
             key: self::localVerifier(),
             verifier: new StatusListTokenVerifier(clock: self::CLOCK),
+            allowedUris: [self::LIST_URI, 'https://example.com/a', 'https://example.com/b', 'https://example.com/c'],
             maxRedirects: 2,
         );
 
@@ -201,7 +205,7 @@ final class StatusListResolverTest extends TokenStatusListTestCase
         // arrange: a cache entry signed by someone else
         $http = new FakeHttpClient([self::LIST_URI => FakeHttpClient::statusListResponse(self::issueToken())]);
         $cache = new ArrayCache;
-        $cache->set('k2gl_tsl_' . hash('sha256', self::LIST_URI), self::tamperedToken());
+        $cache->set(hash('sha256', 'k2gl_tsl_' . self::LIST_URI), ['compact' => self::tamperedToken(), 'fetchedAt' => self::CLOCK]);
         $resolver = self::resolver($http, $cache);
 
         // act
@@ -210,7 +214,7 @@ final class StatusListResolverTest extends TokenStatusListTestCase
         // assert: the fresh copy was fetched and replaced the bad entry
         fact($status->isInvalid())->true();
         fact($http->requests())->count(1);
-        fact(array_values($cache->values)[0])->notContainsString('tampered');
+        fact(array_values($cache->values)[0]['compact'])->notContainsString('tampered');
     }
 
     public function testResolvesHistoricalStatus(): void
@@ -237,7 +241,7 @@ final class StatusListResolverTest extends TokenStatusListTestCase
         $http = new FakeHttpClient([$uri . '&time=' . self::CLOCK => FakeHttpClient::statusListResponse(self::issueToken(uri: $uri))]);
 
         // act
-        $token = self::resolver($http)->fetch($uri, at: self::CLOCK);
+        $token = self::resolver($http, allowedUris: [$uri])->fetch($uri, at: self::CLOCK);
 
         // assert
         fact($token->subject())->is($uri);
@@ -254,14 +258,120 @@ final class StatusListResolverTest extends TokenStatusListTestCase
             ->throws(InvalidStatusListTokenException::class, sprintf('served for time %d was not valid then', $requested));
     }
 
-    private static function resolver(FakeHttpClient $http, ?ArrayCache $cache = null): StatusListResolver
+    public function testRejectsAnUntrustedUriBeforeAnyRequest(): void
     {
+        $http = new FakeHttpClient([]);
+        $resolver = self::resolver($http);
+
+        fact(fn () => $resolver->fetch('https://other.example/list'))->throws(StatusListFetchFailed::class, 'is not trusted');
+        fact($http->requests())->isEmptyArray();
+    }
+
+    public function testRejectsAnUntrustedRedirectBeforeFollowingIt(): void
+    {
+        $http = new FakeHttpClient([self::LIST_URI => new Response(302, ['Location' => 'https://127.0.0.1/admin'])]);
+
+        fact(fn () => self::resolver($http)->fetch(self::LIST_URI))->throws(StatusListFetchFailed::class, 'is not trusted');
+        fact($http->requests())->count(1);
+    }
+
+    #[DataProvider('unsafeUrls')]
+    public function testRejectsUnsafeConfiguredUrls(string $uri): void
+    {
+        fact(fn () => self::resolver(new FakeHttpClient([]), allowedUris: [$uri]))
+            ->throws(InvalidArgumentException::class, 'Invalid trusted HTTPS');
+    }
+
+    /** @return array<string, array{string}> */
+    public static function unsafeUrls(): array
+    {
+        return [
+            'http' => ['http://example.com/status'],
+            'file' => ['file:///etc/passwd'],
+            'relative' => ['/status'],
+            'credentials' => ['https://user:password@example.com/status'],
+            'fragment' => ['https://example.com/status#part'],
+        ];
+    }
+
+    public function testRejectsOversizedResponse(): void
+    {
+        $http = new FakeHttpClient([self::LIST_URI => FakeHttpClient::statusListResponse(self::issueToken())]);
+
+        fact(fn () => self::resolver($http, maxResponseBytes: 10)->fetch(self::LIST_URI))
+            ->throws(StatusListFetchFailed::class, 'exceeds the configured size limit');
+    }
+
+    public function testRejectsOversizedResponseWithoutKnownLength(): void
+    {
+        $stream = $this->createStub(StreamInterface::class);
+        $stream->method('getSize')->willReturn(null);
+        $stream->method('eof')->willReturn(false);
+        $stream->method('read')->willReturn('12345678901');
+        $http = new FakeHttpClient([self::LIST_URI => new Response(200, ['Content-Type' => StatusListResolver::MEDIA_TYPE], $stream)]);
+
+        fact(fn () => self::resolver($http, maxResponseBytes: 10)->fetch(self::LIST_URI))
+            ->throws(StatusListFetchFailed::class, 'exceeds the configured size limit');
+    }
+
+    public function testRefetchesWhenTheCacheReturnsAStaleButCorrectlySignedToken(): void
+    {
+        $http = new FakeHttpClient([self::LIST_URI => FakeHttpClient::statusListResponse(self::issueToken())]);
+        $cache = new ArrayCache;
+        $cache->set(hash('sha256', 'k2gl_tsl_' . self::LIST_URI), [
+            'compact' => self::issueToken(ttl: 60),
+            'fetchedAt' => self::CLOCK - 60,
+        ]);
+
+        self::resolver($http, $cache)->fetch(self::LIST_URI);
+
+        fact($http->requests())->count(1);
+        fact(array_values($cache->values)[0]['fetchedAt'])->is(self::CLOCK);
+    }
+
+    public function testAcceptsAnExpiredNowButValidHistoricalToken(): void
+    {
+        $at = self::CLOCK - 600;
+        $compact = self::issueToken(issuedAt: $at - 60, expiresAt: $at + 60);
+        $http = new FakeHttpClient([self::LIST_URI . '?time=' . $at => FakeHttpClient::statusListResponse($compact)]);
+
+        fact(self::resolver($http)->fetch(self::LIST_URI, at: $at)->toCompact())->is($compact);
+    }
+
+    public function testRejectsAHistoricalTokenWithoutExpiry(): void
+    {
+        $at = self::CLOCK - 600;
+        $http = new FakeHttpClient([self::LIST_URI . '?time=' . $at => FakeHttpClient::statusListResponse(self::issueToken(expiresAt: null))]);
+
+        fact(fn () => self::resolver($http)->fetch(self::LIST_URI, at: $at))
+            ->throws(InvalidStatusListTokenException::class, 'was not valid then');
+    }
+
+    public function testRejectsDuplicateHistoricalTimeParameter(): void
+    {
+        $uri = self::LIST_URI . '?%74ime=1';
+        $http = new FakeHttpClient([]);
+
+        fact(fn () => self::resolver($http, allowedUris: [$uri])->fetch($uri, at: self::CLOCK))
+            ->throws(StatusListFetchFailed::class, 'already contains a time parameter');
+        fact($http->requests())->isEmptyArray();
+    }
+
+    /** @param list<string> $allowedUris */
+    private static function resolver(
+        FakeHttpClient $http,
+        ?ArrayCache $cache = null,
+        array $allowedUris = [self::LIST_URI],
+        int $maxResponseBytes = 32 * 1024 * 1024,
+    ): StatusListResolver {
         return new StatusListResolver(
             httpClient: $http,
             requestFactory: new Psr17Factory,
             key: self::localVerifier(),
             verifier: new StatusListTokenVerifier(clock: self::CLOCK),
             cache: $cache,
+            allowedUris: $allowedUris,
+            maxResponseBytes: $maxResponseBytes,
         );
     }
 
