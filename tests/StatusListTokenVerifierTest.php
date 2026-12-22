@@ -288,6 +288,10 @@ final class StatusListTokenVerifierTest extends TokenStatusListTestCase
             'sub empty'            => [['sub' => ''] + $valid, 'no "sub" claim'],
             'iat missing'          => [array_diff_key($valid, ['iat' => 1]), 'no integer "iat" claim'],
             'iat as string'        => [['iat' => '1'] + $valid, 'no integer "iat" claim'],
+            'exp null'             => [['exp' => null] + $valid, '"exp" claim must be an integer'],
+            'exp at issuance'      => [['exp' => self::CLOCK - 60] + $valid, 'expires before or at issuance'],
+            'ttl null'             => [['ttl' => null] + $valid, '"ttl" claim must be a positive number'],
+            'ttl overflow'         => [['ttl' => 1e40] + $valid, '"ttl" claim must be a positive number'],
             'exp as string'        => [['exp' => 'never'] + $valid, '"exp" claim must be an integer'],
             'exp in the past'      => [['exp' => self::CLOCK - 1] + $valid, 'has expired'],
             'iat in the future'    => [['iat' => self::CLOCK + 1] + $valid, 'issued in the future'],
@@ -297,6 +301,46 @@ final class StatusListTokenVerifierTest extends TokenStatusListTestCase
             'status_list missing'  => [array_diff_key($valid, ['status_list' => 1]), 'no "status_list" claim'],
             'status_list as array' => [['status_list' => [1]] + $valid, 'no "status_list" claim'],
         ];
+    }
+
+    public function testDoesNotResolveKeysForAnUnexpectedSubject(): void
+    {
+        $resolver = new class () implements KeyResolver {
+            public function resolve(stdClass $header, stdClass $payload): Verifier
+            {
+                throw new TokenStatusListException('Unexpected key resolution.');
+            }
+        };
+
+        fact(fn () => self::verifier()->verify(self::issueToken(), $resolver, expectedUri: 'https://example.com/other'))
+            ->throws(InvalidStatusListTokenException::class, 'does not match the referenced URI');
+    }
+
+    public function testRejectsNullCriticalExtensionsAndUnencodedPayloads(): void
+    {
+        foreach ([['crit' => null], ['b64' => false], ['b64' => null]] as $additional) {
+            $compact = self::craft($additional + ['alg' => 'ES256', 'typ' => 'statuslist+jwt'], self::validPayload());
+
+            fact(fn () => self::verifier()->verify($compact, self::localVerifier()))
+                ->throws(InvalidStatusListTokenException::class, 'critical header extension');
+        }
+    }
+
+    public function testRejectsAReplayOlderThanTheConfiguredMaximumAge(): void
+    {
+        $verifier = new StatusListTokenVerifier(clock: self::CLOCK, maxAgeSeconds: 60);
+
+        fact(fn () => $verifier->verify(self::issueToken(), self::localVerifier()))
+            ->throws(InvalidStatusListTokenException::class, 'configured maximum age');
+        fact($verifier->verify(self::issueToken(issuedAt: self::CLOCK - 59), self::localVerifier())->issuedAt())
+            ->is(self::CLOCK - 59);
+    }
+
+    public function testFreshnessDoesNotOverflow(): void
+    {
+        $token = self::verifier()->verify(self::issueToken(expiresAt: null, ttl: PHP_INT_MAX), self::localVerifier());
+
+        fact($token->freshUntil(self::CLOCK))->is(PHP_INT_MAX);
     }
 
     public function testAcceptsAFractionalTtl(): void

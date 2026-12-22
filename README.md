@@ -44,6 +44,7 @@ $resolver = new StatusListResolver(
     httpClient: $psr18Client,
     requestFactory: $psr17RequestFactory,
     key: PublicKey::fromPem($issuerPublicKeyPem),
+    allowedUris: ['https://example.com/statuslists/1'],
     cache: $psr16Cache, // optional
 );
 
@@ -62,7 +63,19 @@ $status->value;          // the raw value, for application-specific statuses
 (following redirects), verify the token, require `sub` to equal the referenced URI, and
 read the index — an index beyond the list is rejected, not reported as valid. With a
 PSR-16 cache the token is reused for `ttl` seconds, bounded by `exp`, and every cached copy
-is verified again before use.
+is verified again before use. Its original fetch time is retained so that a cache
+returning an expired entry cannot extend the TTL.
+
+Configure `allowedUris` from trusted application configuration, including any
+approved absolute HTTPS redirect destinations. The resolver refuses other addresses
+before making a request. Associate the list URLs and signing key with the verified
+credential issuer; configure the HTTP client to verify TLS, use timeouts and leave
+redirect handling to the resolver. The default response limit is 32 MiB
+(`maxResponseBytes`); also bound downloads in the HTTP client itself.
+
+Version 2 requires `allowedUris` when constructing an online resolver. Existing
+cache entries are refreshed automatically. Out-of-band signature verification and
+non-HTTP status references continue to work.
 
 Validate the Referenced Token itself first (signature, `exp`); the specification is explicit
 that an expired token with a `VALID` status is still expired.
@@ -85,7 +98,9 @@ final class IssuerKeys implements KeyResolver
 
 Historical status (Section 8.4): `$resolver->fetch($uri, at: $timestamp)` sends
 `?time=…` and rejects a response that was not valid at that moment — a static host that
-ignores the query does not pass off the current list as an old one.
+ignores the query does not pass off the current list as an old one. Both `iat`
+and `exp` must establish the interval containing the requested timestamp, even
+when the list is expired today. Historical lookups bypass the cache.
 
 ### Publish a Status List (Status Issuer)
 
@@ -130,6 +145,7 @@ use K2gl\TokenStatusList\StatusListTokenVerifier;
 $verifier = new StatusListTokenVerifier(
     allowedAlgorithms: ['ES256'],  // default: ES256/384/512, EdDSA, RS256/384/512
     clockLeewaySeconds: 60,
+    maxAgeSeconds: 86400, // optional signed iat age limit for current lookups
 );
 
 $token = $verifier->verify($compact, $issuerKey, expectedUri: $reference->uri);

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace K2gl\TokenStatusList;
 
+use InvalidArgumentException;
 use K2gl\Dsse\Verifier;
 use K2gl\TokenStatusList\Exception\InvalidStatusListTokenException;
 use K2gl\TokenStatusList\Internal\JwtParts;
@@ -30,30 +31,32 @@ final class StatusListTokenVerifier
      * @param int|null $clock unix time to validate against; null for the system clock
      * @param int $clockLeewaySeconds tolerance for `iat`/`exp` against clock skew
      * @param int $maxListBytes decompressed Status List size limit
+     * @param int|null $maxAgeSeconds maximum age of a current token, measured from signed iat
      */
     public function __construct(
         private readonly array $allowedAlgorithms = self::DEFAULT_ALGORITHMS,
         private readonly ?int $clock = null,
         private readonly int $clockLeewaySeconds = 0,
         private readonly int $maxListBytes = StatusList::DEFAULT_MAX_BYTES,
-    ) {}
+        private readonly ?int $maxAgeSeconds = null,
+    ) {
+        if ($clockLeewaySeconds < 0 || $maxListBytes < 1 || ($maxAgeSeconds !== null && $maxAgeSeconds < 1)) {
+            throw new InvalidArgumentException('Invalid status list verification limits.');
+        }
+    }
 
     /**
      * @param Verifier|KeyResolver $key the issuer's key, or how to find it
      * @param string|null $expectedUri the `uri` from the Referenced Token; `sub` must equal it
+     * @param int|null $at historical validation time, requiring both iat and exp
      */
-    public function verify(string $compact, Verifier|KeyResolver $key, ?string $expectedUri = null): StatusListToken
+    public function verify(string $compact, Verifier|KeyResolver $key, ?string $expectedUri = null, ?int $at = null): StatusListToken
     {
         $jwt = JwtParts::parse($compact);
         $header = $jwt->header();
         $this->assertHeader($header);
         $payload = $jwt->payload();
-
-        $verifier = $key instanceof KeyResolver ? $key->resolve($header, $payload) : $key;
-
-        if (! $verifier->verify($jwt->signingInput(), $jwt->signature())) {
-            throw new InvalidStatusListTokenException('The Status List Token signature is invalid.');
-        }
+        $signature = $jwt->signature();
 
         $subject = $payload->sub ?? null;
 
@@ -69,6 +72,12 @@ final class StatusListTokenVerifier
             ));
         }
 
+        $verifier = $key instanceof KeyResolver ? $key->resolve($header, $payload) : $key;
+
+        if (! $verifier->verify($jwt->signingInput(), $signature)) {
+            throw new InvalidStatusListTokenException('The Status List Token signature is invalid.');
+        }
+
         $issuedAt = $payload->iat ?? null;
 
         if (! is_int($issuedAt)) {
@@ -77,17 +86,19 @@ final class StatusListTokenVerifier
 
         $expiresAt = $payload->exp ?? null;
 
-        if ($expiresAt !== null && ! is_int($expiresAt)) {
+        if (property_exists($payload, 'exp') && ! is_int($expiresAt)) {
             throw new InvalidStatusListTokenException('The Status List Token "exp" claim must be an integer.');
         }
 
         $ttl = $payload->ttl ?? null;
 
-        if ($ttl !== null && (! is_int($ttl) && ! is_float($ttl) || $ttl <= 0)) {
+        if (property_exists($payload, 'ttl')
+            && ((! is_int($ttl) && ! is_float($ttl)) || $ttl <= 0
+                || (is_float($ttl) && (! is_finite($ttl) || $ttl >= PHP_INT_MAX)))) {
             throw new InvalidStatusListTokenException('The Status List Token "ttl" claim must be a positive number.');
         }
 
-        $this->assertTimeWindow($issuedAt, $expiresAt);
+        $this->assertTimeWindow($issuedAt, $expiresAt, $at);
         $statusList = $payload->status_list ?? null;
 
         if (! $statusList instanceof stdClass) {
@@ -134,17 +145,38 @@ final class StatusListTokenVerifier
 
         // RFC 7515 Section 4.1.11: a JWS with critical extensions we do not
         // understand is invalid — and this package understands none.
-        if (isset($header->crit)) {
+        if (property_exists($header, 'crit') || (property_exists($header, 'b64') && $header->b64 !== true)) {
             throw new InvalidStatusListTokenException('The Status List Token uses a critical header extension.');
         }
     }
 
-    private function assertTimeWindow(int $issuedAt, ?int $expiresAt): void
+    private function assertTimeWindow(int $issuedAt, ?int $expiresAt, ?int $at): void
     {
+        if ($expiresAt !== null && $expiresAt <= $issuedAt) {
+            throw new InvalidStatusListTokenException('The Status List Token expires before or at issuance.');
+        }
+
+        if ($at !== null) {
+            if ($expiresAt === null || $issuedAt > $at || $expiresAt <= $at) {
+                throw new InvalidStatusListTokenException(sprintf(
+                    'The Status List Token served for time %d was not valid then (iat %d, exp %s).',
+                    $at,
+                    $issuedAt,
+                    $expiresAt ?? 'none',
+                ));
+            }
+
+            return;
+        }
+
         $now = $this->now();
 
         if ($issuedAt > $now + $this->clockLeewaySeconds) {
             throw new InvalidStatusListTokenException('The Status List Token is issued in the future.');
+        }
+
+        if ($this->maxAgeSeconds !== null && $now - $issuedAt >= $this->maxAgeSeconds) {
+            throw new InvalidStatusListTokenException('The Status List Token exceeds the configured maximum age.');
         }
 
         if ($expiresAt !== null && $expiresAt + $this->clockLeewaySeconds <= $now) {

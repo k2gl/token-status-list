@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.0
+
+- Require explicit trusted HTTPS URLs in `StatusListResolver` (including redirects).
+  Pass `allowedUris` from local trust configuration when migrating from 1.x.
+- Bound the response body before decoding and retain the original fetch timestamp
+  when caching; verify signed claims and cache freshness before reuse.
+- Resolve historical lists at the requested time, requiring an interval established
+  by both `iat` and `exp`, including lists that are expired today.
+- Add an optional maximum age for current list tokens. Reject malformed time claims,
+  unsupported critical headers and subject mismatches before resolving signing keys.
+- Enforce provenance of DSSE in CI.
+
 ## 1.0.0
 
 - Initial release: Token Status List per draft-ietf-oauth-status-list-21.
