@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0
+
+- Add `StatusListResolver::fetchAggregation()` and `prefetch()` for Section 9
+  aggregation documents, with a bounded list count and per-list failure reports.
+  Every URL and redirect remains subject to the configured allowlist.
+- Add `checkCached()` for cache-only checks of fresh, re-verified tokens.
+  Missing, stale or invalid cached lists fail without HTTP retrieval.
+- Require the trusted DSSE release workflow and source revision in CI.
+
 ## 2.0.0
 
 - Require explicit trusted HTTPS URLs in `StatusListResolver` (including redirects).

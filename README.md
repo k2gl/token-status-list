@@ -102,6 +102,59 @@ ignores the query does not pass off the current list as an old one. Both `iat`
 and `exp` must establish the interval containing the requested timestamp, even
 when the list is expired today. Historical lookups bypass the cache.
 
+### Prefetch Status Lists and verify offline
+
+Section 9 defines an optional aggregation endpoint. The issuer can publish
+`application/json` containing a list of Status List Token URIs:
+
+```json
+{
+  "status_lists": [
+    "https://example.com/statuslists/1",
+    "https://example.com/statuslists/2"
+  ]
+}
+```
+
+Set up the resolver with a cache and the trusted aggregation URL, status list
+URLs and any approved redirects. An aggregation may be discovered through
+issuer metadata or a verified list's `aggregationUri()`; the URL still has
+to be approved by the relying party.
+
+```php
+$resolver = new StatusListResolver(
+    httpClient: $psr18Client,
+    requestFactory: $psr17RequestFactory,
+    key: $issuerKey,
+    allowedUris: [
+        'https://example.com/statuslists',
+        'https://example.com/statuslists/1',
+        'https://example.com/statuslists/2',
+    ],
+    cache: $psr16Cache,
+);
+
+$result = $resolver->prefetch('https://example.com/statuslists', maxLists: 100);
+$result->cached;   // URIs with fresh, verified cached tokens
+$result->failures; // URI => diagnostic for each unsuccessful list
+
+// Later, during a presentation:
+$status = $resolver->checkCached($reference);
+```
+
+Each list is processed independently, including failures caused by an
+untrusted URL, invalid signature or unavailable cache. The aggregation
+response uses the resolver's byte limit; `maxLists` bounds the number of
+entries. `fetchAggregation()` can also retrieve just the URI list.
+
+`checkCached()` requires a fresh, verified cached token. It throws
+`StatusListFetchFailed` for an unavailable, invalid or expired copy and never
+fetches a status list over HTTP. Use a locally available verification key
+or a key resolver that works offline. The application should prefetch before
+the expected presentation window and choose an acceptable maximum age for
+signed lists. The cache retains the original fetch timestamp; configure it
+as trusted local storage.
+
 ### Publish a Status List (Status Issuer)
 
 ```php
@@ -167,8 +220,8 @@ complete ZLIB stream, and a list that inflates beyond a size limit (16 MiB by de
   Section 8.3 validation rules), issue and verify.
 - Fetching over PSR-18 with content negotiation, redirects, historical resolution, and
   PSR-16 caching per the `ttl`/`exp` guidance of Section 13.7.
-- `aggregation_uri` is surfaced on the list; walking a Status List Aggregation (Section 9)
-  is left to the application.
+- Status List Aggregation (Section 9), bounded prefetch into a PSR-16 cache, and
+  cache-only status checks.
 - CWT/CBOR representations (Section 4.3, 5.2, 6.3) are not implemented — no CBOR
   dependency; the JOSE side is what SD-JWT VC deployments use.
 - MAC-protected tokens (Section 11.6) are not supported; asymmetric signatures only.

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace K2gl\TokenStatusList;
 
 use InvalidArgumentException;
+use JsonException;
 use K2gl\Dsse\Verifier;
 use K2gl\TokenStatusList\Exception\StatusListFetchFailed;
 use K2gl\TokenStatusList\Exception\TokenStatusListException;
@@ -12,6 +13,8 @@ use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\SimpleCache\CacheInterface;
+use Psr\SimpleCache\CacheException;
+use stdClass;
 use Throwable;
 
 /**
@@ -38,8 +41,10 @@ final class StatusListResolver
 {
     public const MEDIA_TYPE = 'application/statuslist+jwt';
 
+    public const AGGREGATION_MEDIA_TYPE = 'application/json';
+
     /**
-     * @param list<string> $allowedUris trusted HTTPS list and redirect URLs
+     * @param list<string> $allowedUris trusted HTTPS list, aggregation and redirect URLs
      * @param int $maxResponseBytes maximum JWT response size before decoding
      */
     public function __construct(
@@ -95,6 +100,95 @@ final class StatusListResolver
         return $token;
     }
 
+    /**
+     * Check a reference using a fresh, re-verified cached token. This method
+     * never fetches a status list over HTTP. A KeyResolver used offline must
+     * also resolve its signing keys locally.
+     */
+    public function checkCached(StatusReference $reference): Status
+    {
+        $this->assertAllowed($reference->uri);
+
+        return $this->requireCachedToken($reference->uri)->status($reference);
+    }
+
+    /**
+     * Read a Status List Aggregation (Section 9). Its entries are identifiers
+     * only; they must still pass the configured URL and signature policies.
+     *
+     * @return list<string>
+     */
+    public function fetchAggregation(string $uri, int $maxLists = 100): array
+    {
+        if ($maxLists < 1) {
+            throw new InvalidArgumentException('The maximum number of status lists must be positive.');
+        }
+
+        $this->assertAllowed($uri);
+
+        try {
+            $document = json_decode($this->request($uri, self::AGGREGATION_MEDIA_TYPE), flags: JSON_THROW_ON_ERROR);
+        } catch (JsonException $e) {
+            throw new StatusListFetchFailed('Invalid Status List Aggregation JSON.', previous: $e);
+        }
+
+        $uris = $document instanceof stdClass ? ($document->status_lists ?? null) : null;
+
+        if (! is_array($uris) || ! array_is_list($uris) || $uris === []) {
+            throw new StatusListFetchFailed('A Status List Aggregation must contain a non-empty status_lists array.');
+        }
+
+        if (count($uris) > $maxLists) {
+            throw new StatusListFetchFailed('The Status List Aggregation exceeds the configured list count limit.');
+        }
+
+        foreach ($uris as $listUri) {
+            if (! is_string($listUri) || preg_match('/^[A-Za-z][A-Za-z0-9+.-]*:\S+$/D', $listUri) !== 1) {
+                throw new StatusListFetchFailed('Every Status List Aggregation entry must be a URI.');
+            }
+        }
+
+        return array_values(array_unique($uris));
+    }
+
+    /**
+     * Fetch and cache the authorized lists in the aggregation. A failure
+     * for an individual list does not prevent the other lists from being
+     * processed (Section 9). Offline checks require a fresh cached copy.
+     */
+    public function prefetch(string $aggregationUri, int $maxLists = 100): StatusListPrefetchResult
+    {
+        if ($this->cache === null) {
+            throw new InvalidArgumentException('Status List prefetch requires a PSR-16 cache.');
+        }
+
+        $cached = [];
+        $failures = [];
+
+        foreach ($this->fetchAggregation($aggregationUri, $maxLists) as $uri) {
+            try {
+                $this->fetch($uri);
+                $this->requireCachedToken($uri);
+                $cached[] = $uri;
+            } catch (TokenStatusListException|CacheException $e) {
+                $failures[$uri] = $e->getMessage();
+            }
+        }
+
+        return new StatusListPrefetchResult($cached, $failures);
+    }
+
+    private function requireCachedToken(string $uri): StatusListToken
+    {
+        try {
+            $token = $this->cachedToken($uri);
+        } catch (CacheException $e) {
+            throw new StatusListFetchFailed('Reading the cached Status List Token failed.', previous: $e);
+        }
+
+        return $token ?? throw new StatusListFetchFailed(sprintf('No fresh verified cached Status List Token for "%s".', $uri));
+    }
+
     private function fetchAt(string $uri, int $at): StatusListToken
     {
         $query = parse_url($uri, PHP_URL_QUERY);
@@ -137,12 +231,12 @@ final class StatusListResolver
         }
     }
 
-    private function request(string $uri): string
+    private function request(string $uri, string $mediaType = self::MEDIA_TYPE): string
     {
         $location = $uri;
 
         for ($hop = 0; ; $hop++) {
-            $response = $this->send($location);
+            $response = $this->send($location, $mediaType);
             $status = $response->getStatusCode();
 
             if ($status >= 200 && $status < 300) {
@@ -165,20 +259,21 @@ final class StatusListResolver
 
         $contentType = strtolower(trim(explode(';', $response->getHeaderLine('Content-Type'))[0]));
 
-        if ($contentType !== self::MEDIA_TYPE) {
+        if ($contentType !== $mediaType) {
             throw new StatusListFetchFailed(sprintf(
                 'Expected %s from %s, got "%s".',
-                self::MEDIA_TYPE,
+                $mediaType,
                 $location,
                 $response->getHeaderLine('Content-Type'),
             ));
         }
 
+        $responseName = $mediaType === self::MEDIA_TYPE ? 'Status List Token' : 'Status List Aggregation';
         $body = $response->getBody();
         $size = $body->getSize();
 
         if ($size !== null && $size > $this->maxResponseBytes) {
-            throw new StatusListFetchFailed('The Status List Token response exceeds the configured size limit.');
+            throw new StatusListFetchFailed(sprintf('The %s response exceeds the configured size limit.', $responseName));
         }
 
         $compact = '';
@@ -194,7 +289,7 @@ final class StatusListResolver
                 $compact .= $chunk;
 
                 if (strlen($compact) > $this->maxResponseBytes) {
-                    throw new StatusListFetchFailed('The Status List Token response exceeds the configured size limit.');
+                    throw new StatusListFetchFailed(sprintf('The %s response exceeds the configured size limit.', $responseName));
                 }
 
                 if ($body->eof()) {
@@ -202,22 +297,22 @@ final class StatusListResolver
                 }
 
                 if ($chunk === '') {
-                    throw new StatusListFetchFailed('The Status List Token response stream stopped before EOF.');
+                    throw new StatusListFetchFailed(sprintf('The %s response stream stopped before EOF.', $responseName));
                 }
             }
         } catch (StatusListFetchFailed $e) {
             throw $e;
         } catch (Throwable $e) {
-            throw new StatusListFetchFailed('Reading the Status List Token response failed.', previous: $e);
+            throw new StatusListFetchFailed(sprintf('Reading the %s response failed.', $responseName), previous: $e);
         }
 
         return trim($compact);
     }
 
-    private function send(string $uri): ResponseInterface
+    private function send(string $uri, string $mediaType): ResponseInterface
     {
         try {
-            $request = $this->requestFactory->createRequest('GET', $uri)->withHeader('Accept', self::MEDIA_TYPE);
+            $request = $this->requestFactory->createRequest('GET', $uri)->withHeader('Accept', $mediaType);
 
             return $this->httpClient->sendRequest($request);
         } catch (Throwable $e) {
